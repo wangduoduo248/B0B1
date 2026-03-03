@@ -1,0 +1,56 @@
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.idea/
+.env
+*.log
+*.csv
+*.xlsx
+*.pt
+*.pth
+*.ckpt
+
+# Datasets / archives
+*.tar.gz
+*.tgz
+*.zip
+*.7z
+
+# Numpy / torch artifacts
+*.npz
+*.npy
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# MNIST raw files
+*-idx*-ubyte
+
+# Images (exclude all)
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.bmp
+*.tif
+*.tiff
+*.webp
+*.svg
+
+
+# Common data/output folders (按你的项目情况保留/删减)
+cifar*/
+MNIST*/
+outputs/
+output/
+runs/
+results/
+test_outputs/
+datasets/
+hadamard64_diff/
+scatter_bank/
+

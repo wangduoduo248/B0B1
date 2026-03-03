@@ -1,0 +1,36 @@
+torch>=2.1
+numpy>=1.24
+pyyaml>=6.0
+tqdm>=4.66
+tensorboard>=2.14
+
+
+
+# 训练语句：第一行是真的
+# python -m src.train --config configs/data_simulation.yaml
+
+# python -m src.train --config configs/m1024.yaml
+# python -m src.train --config configs/m2048.yaml
+# python -m src.train --config configs/m4095.yaml
+
+# 测试/推理：第一行是真的
+# python -m src.test --ckpt runs\sim_m1024\best.pt
+
+# python -m src.train --config configs/m2048.yaml --mode test --resume runs/exp_xxx/best.pt
+
+
+
+
+用你离线生成脚本批量生成 N 个 PSF（建议先 50 个起步）
+
+每个 PSF 生成一个 4095 行的 scatter npz
+
+写 scatter_manifest.csv（把路径和参数都写进去）
+
+修改 data_simulation.yaml，改用 scatter_manifest + split_seed + ratios
+
+按上面的补丁修改 data.py（manifest 加载 + split 过滤）
+
+修改 test.py 增加 psf_id 的统计（可选但强烈建议）
+
+跑训练、跑测试，确认 train/test PSF 交集为 0

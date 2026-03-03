@@ -1,0 +1,1864 @@
+我现在要做的是 bucket 信号的“条件去噪/去散射映射”，且要对 不同散射强度/噪声统计 都稳健。我正在做“前向散射介质下的计算关联成像”，照明模式为差分化 Hadamard 正交散斑，空间分辨率 64×64。
+散射介质数值模型：使用高斯随机场模拟散射；不同散射强度对应不同的高斯噪声均值与方差；散射作用通过“高斯噪声与 Hadamard 散斑卷积”实现，卷积结果作为到达物体处的波前散斑。
+探测方式：桶探测器对每个照明模式输出单像素强度信号 b。
+我可以在仿真中同时得到：
+干净桶信号 bclean:散斑未经过前向散射干扰时的桶信号
+实际桶信号 breal:经过前向散射/噪声后得到的桶信号（训练集中覆盖多种散射强度与噪声统计）
+
+学习任务：训练一个神经网络 fθ，学习从 breal→bclean的映射；要求对“不同散射强度（噪声均值/方差变化）”具有稳健泛化。测试时仅输入 breal恢复 bclean.目前我已经设计好了深度网络方案,但是在数据集加载这里有疑惑,因为我的数据是通过另外的渠道生成的,我会把数据生成代码给你
+
+当下我的深度网络方案中的数据集加载代码如下:
+# src/data.py
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+class BucketDataset(Dataset):
+    def __init__(self, cfg, split="train"):
+        self.cfg = cfg
+        self.split = split
+        self.mode = cfg["data"]["mode"]
+        self.M = cfg["data"]["M"]
+
+        if self.mode == "npy":
+            # TODO: load npy paths from cfg
+            pass
+        else:
+            self.size = cfg["data"]["train_size"] if split == "train" else cfg["data"]["val_size"]
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self, idx):
+        if self.mode == "simulate":
+            # TODO: replace with your simulation
+            M = self.M
+            mu = np.random.uniform(*self.cfg["data"]["mu_range"])
+            sigma = np.random.uniform(*self.cfg["data"]["sigma_range"])
+            logvar = np.log(sigma**2 + 1e-12)
+
+            # placeholder demo
+            b_clean = np.random.randn(M).astype(np.float32)
+            noise = (mu + sigma * np.random.randn(M)).astype(np.float32)
+            b_real = b_clean + noise
+
+            return {
+                "b_real": torch.from_numpy(b_real),
+                "b_clean": torch.from_numpy(b_clean),
+                "mu": torch.tensor([mu], dtype=torch.float32),
+                "logvar": torch.tensor([logvar], dtype=torch.float32),
+            }
+        else:
+            # TODO: read from npy
+            raise NotImplementedError
+
+###数据生成代码(哈达玛散斑生成代码\不同的高斯随机场生成代码\散射介质作用代码\桶信号生成代码):
+
+###generate_hadamard.py:
+import numpy as np
+import os
+from pathlib import Path
+
+try:
+    from tqdm import tqdm
+except ImportError:
+    tqdm = lambda x: x
+
+try:
+    import imageio.v2 as imageio
+except ImportError:
+    imageio = None
+
+
+# ============================================================
+# 1) Sylvester Hadamard matrix generator (power of 2 only)
+# ============================================================
+def hadamard_sylvester(n: int) -> np.ndarray:
+    """
+    Generate Hadamard matrix H_n using Sylvester construction.
+    n must be power of 2.
+    Return: (n, n) with entries in {+1, -1}
+    """
+    if (n & (n - 1)) != 0:
+        raise ValueError("n must be power of 2 (e.g., 4096).")
+
+    H = np.array([[1]], dtype=np.int8)
+    while H.shape[0] < n:
+        H = np.block([[H, H],
+                      [H, -H]])
+    return H
+
+
+# ============================================================
+# 2) Convert ±1 pattern to positive/negative binary pair
+# ============================================================
+def hadamard_to_diff_pair(pattern_pm1: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """
+    pattern_pm1: 2D array in {+1, -1}
+    Return:
+        pattern_plus  in {0,1}, where +1 -> 1 else 0
+        pattern_minus in {0,1}, where -1 -> 1 else 0
+    """
+    p_plus = (pattern_pm1 == 1).astype(np.uint8)
+    p_minus = (pattern_pm1 == -1).astype(np.uint8)
+    return p_plus, p_minus
+
+
+# ============================================================
+# 3) Main generator for 64x64 Hadamard patterns
+# ============================================================
+def generate_hadamard_diff_patterns(
+        Nx: int = 64,
+        Ny: int = 64,
+        save_dir: str = "./hadamard64_diff",
+        save_png: bool = True,
+        save_npz: bool = True,
+        include_dc_pattern: bool = False,
+        dtype_storage=np.uint8
+):
+    """
+    Generate Hadamard differential (positive/negative) binary patterns for Nx*Ny pixels.
+    Output patterns are in {0,1}, and optionally saved as PNG {0,255} for DMD/projector.
+
+    include_dc_pattern:
+        If True, include the all-ones Hadamard row (first row). (Usually you may discard it.)
+        If False, skip k=0 (DC row) to avoid strong DC bias and reduce frames by 2.
+    """
+    Npix = Nx * Ny
+    assert (Npix & (Npix - 1)) == 0, "Nx*Ny must be power of 2, e.g. 4096."
+
+    out_dir = Path(save_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # ---- generate Hadamard basis
+    print(f"[INFO] Generating Hadamard matrix H_{Npix} (this may take some seconds)...")
+    H = hadamard_sylvester(Npix)  # shape (4096, 4096), ±1
+
+    # Decide which rows to use
+    start_idx = 0 if include_dc_pattern else 1
+    row_indices = np.arange(start_idx, Npix)
+
+    # Save metadata order file
+    # Each row corresponds to one Hadamard row (k), and maps to two frames (+ and -)
+    order_lines = []
+    order_lines.append("k,frame_plus,frame_minus\n")
+
+    # Optionally store patterns in memory for fast simulation
+    # patterns_plus/minus: (K, Nx, Ny)
+    K = len(row_indices)
+    patterns_plus = np.zeros((K, Nx, Ny), dtype=dtype_storage)
+    patterns_minus = np.zeros((K, Nx, Ny), dtype=dtype_storage)
+
+    print(f"[INFO] Generating {K} Hadamard rows -> {2 * K} binary frames (plus/minus).")
+    frame_id = 0
+
+    for idx_in_list, k in enumerate(tqdm(row_indices)):
+        # reshape kth row to 2D pattern
+        pk = H[k, :].reshape(Nx, Ny)  # ±1
+
+        # convert to binary pair
+        p_plus, p_minus = hadamard_to_diff_pair(pk)
+
+        patterns_plus[idx_in_list] = p_plus
+        patterns_minus[idx_in_list] = p_minus
+
+        # ---- save as PNG for experiment (0/255)
+        if save_png and imageio is not None:
+            plus_name = f"frame_{frame_id:05d}_k{k:04d}_plus.png"
+            minus_name = f"frame_{frame_id + 1:05d}_k{k:04d}_minus.png"
+            imageio.imwrite(out_dir / plus_name, (p_plus * 255).astype(np.uint8))
+            imageio.imwrite(out_dir / minus_name, (p_minus * 255).astype(np.uint8))
+
+        # update order file
+        order_lines.append(f"{k},{frame_id},{frame_id + 1}\n")
+        frame_id += 2
+
+    # save order csv
+    with open(out_dir / "projection_order.csv", "w", encoding="utf-8") as f:
+        f.writelines(order_lines)
+
+    # save as NPZ for simulation
+    if save_npz:
+        np.savez_compressed(
+            out_dir / "hadamard64_diff_patterns.npz",
+            patterns_plus=patterns_plus,
+            patterns_minus=patterns_minus,
+            Nx=Nx, Ny=Ny,
+            include_dc_pattern=include_dc_pattern,
+            used_k_indices=row_indices
+        )
+
+    print("[DONE] Patterns saved to:", str(out_dir.resolve()))
+    print("       projection_order.csv : mapping k -> (plus_frame, minus_frame)")
+    if save_npz:
+        print("       hadamard64_diff_patterns.npz : patterns stored for fast simulation")
+    if save_png and imageio is None:
+        print("[WARN] imageio not installed, PNG not saved. pip install imageio")
+
+
+# ============================================================
+# 4) Run (example)
+# ============================================================
+if __name__ == "__main__":
+    generate_hadamard_diff_patterns(
+        Nx=64,
+        Ny=64,
+        save_dir="./hadamard64_diff",
+        save_png=True,  # for DMD / projector
+        save_npz=True,  # for simulation
+        include_dc_pattern=False  # skip the DC all-ones row by default
+    )
+
+###cgrf_psf.py:
+import numpy as np
+from pathlib import Path
+
+try:
+    import imageio.v2 as imageio
+except ImportError:
+    imageio = None
+
+# Optional: only for making a triplet montage image
+try:
+    import matplotlib.pyplot as plt
+except ImportError:
+    plt = None
+
+
+# ============================================================
+# 1) 2D Gaussian kernel g_{sigma_c}
+# ============================================================
+def gaussian_kernel_2d(ksize: int, sigma_c: float, normalize_sum: bool = True) -> np.ndarray:
+    """
+    Build a 2D Gaussian kernel g_{sigma_c}.
+    ksize: odd integer
+    sigma_c: correlation length in pixels
+    normalize_sum: if True, enforce sum(g)=1 (recommended)
+    """
+    if ksize % 2 == 0:
+        raise ValueError("ksize must be odd.")
+    if sigma_c <= 0:
+        raise ValueError("sigma_c must be > 0.")
+
+    r = ksize // 2
+    yy, xx = np.mgrid[-r:r+1, -r:r+1]
+    g = np.exp(-(xx**2 + yy**2) / (2.0 * sigma_c**2)).astype(np.float64)
+
+    if normalize_sum:
+        g = g / (g.sum() + 1e-12)
+    return g
+
+
+# ============================================================
+# 2) 2D convolution "same" via FFT (fast, no scipy needed)
+# ============================================================
+def conv2_same_fft(a: np.ndarray, k: np.ndarray) -> np.ndarray:
+    """
+    2D convolution with output same size as input a, using FFT.
+    a: (H, W)
+    k: (kh, kw)
+    return: (H, W)
+    """
+    H, W = a.shape
+    kh, kw = k.shape
+
+    outH = H + kh - 1
+    outW = W + kw - 1
+
+    A = np.fft.fft2(a, s=(outH, outW))
+    K = np.fft.fft2(k, s=(outH, outW))
+    full = np.fft.ifft2(A * K).real
+
+    start_y = (kh - 1) // 2
+    start_x = (kw - 1) // 2
+    return full[start_y:start_y + H, start_x:start_x + W]
+
+
+# ============================================================
+# 3) CGRF-PSF generator (STRICT pipeline you required)
+#     w -> z=w⊗g -> h0=mu+alpha*z -> h1=max(h0,0) -> h=h1/sum(h1)
+# ============================================================
+def generate_cgrf_psf(
+    mu: float,
+    sigma2: float,
+    ksize: int,
+    sigma_c: float,
+    seed: int | None = None,
+    return_debug: bool = False,
+):
+    """
+    Generate PSF using CGRF with strict pipeline.
+
+    Statistical definition:
+      (mu, sigma2) are defined at h0 stage (before nonneg & normalize).
+      h0 = mu + alpha*z, z = w ⊗ g_{sigma_c}
+      alpha calibrated so Var(h0)=sigma2.
+
+    Returns:
+      h: final PSF with h>=0 and sum(h)=1
+      debug: optional dict
+    """
+    if ksize % 2 == 0:
+        raise ValueError("ksize must be odd.")
+    if sigma2 < 0:
+        raise ValueError("sigma2 must be >= 0.")
+    if sigma_c <= 0:
+        raise ValueError("sigma_c must be > 0.")
+
+    rng = np.random.default_rng(seed)
+
+    # ---- Step 1: w ~ N(0,1)
+    w = rng.standard_normal((ksize, ksize)).astype(np.float64)
+
+    # ---- Step 2: z = w ⊗ g_{sigma_c}
+    g = gaussian_kernel_2d(ksize=ksize, sigma_c=sigma_c, normalize_sum=True)
+    z = conv2_same_fft(w, g)
+
+    # ---- Step 3: h0 = mu + alpha*z, enforce Var(h0)=sigma2 by alpha calibration
+    z_std = float(z.std())
+    if sigma2 == 0.0:
+        alpha = 0.0
+    else:
+        alpha = np.sqrt(sigma2) / (z_std + 1e-12)
+    h0 = mu + alpha * z
+
+    # ---- Step 4: h1 = max(h0,0)
+    h1 = np.maximum(h0, 0.0)
+
+    # ---- Step 5: h = h1 / sum(h1)
+    s = float(h1.sum())
+    if s <= 1e-18:
+        # If everything is clipped to zero (mu too small vs sigma), add tiny pedestal
+        h1 = h1 + 1e-12
+        s = float(h1.sum())
+    h = h1 / s
+
+    if not return_debug:
+        return h
+
+    debug = {
+        "alpha": float(alpha),
+        "stats": {
+            "z_mean": float(z.mean()),
+            "z_var": float(z.var()),
+            "h0_mean": float(h0.mean()),
+            "h0_var": float(h0.var()),  # should be ~ sigma2
+            "zero_ratio_h1": float(np.mean(h1 <= 0.0)),
+            "h_sum": float(h.sum()),
+            "h_min": float(h.min()),
+            "h_max": float(h.max()),
+        }
+    }
+    return h, debug
+
+
+# ============================================================
+# 4) Save PSF as NPZ and PNG
+# ============================================================
+def save_psf(psf: np.ndarray, out_dir: Path, basename: str):
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Save npz for simulation
+    np.savez_compressed(out_dir / f"{basename}.npz", psf=psf)
+
+    # Save png for visualization
+    if imageio is not None:
+        vis = psf - psf.min()
+        vis = vis / (vis.max() + 1e-12)
+        imageio.imwrite(out_dir / f"{basename}.png", (vis * 255).astype(np.uint8))
+    else:
+        print("[WARN] imageio not installed, PNG not saved. pip install imageio")
+
+
+def save_triplet_montage(psf_list, title_list, out_path: Path):
+    """
+    Save a 1x3 montage using matplotlib (optional).
+    """
+    if plt is None:
+        print("[WARN] matplotlib not installed, montage not saved. pip install matplotlib")
+        return
+
+    fig = plt.figure(figsize=(12, 4))
+    for i, (psf, t) in enumerate(zip(psf_list, title_list), start=1):
+        ax = fig.add_subplot(1, 3, i)
+        ax.imshow(psf, cmap="gray")
+        ax.set_title(t)
+        ax.axis("off")
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+
+
+# ============================================================
+# 5) Main: generate three PSFs with three parameter sets
+# ============================================================
+if __name__ == "__main__":
+    out_dir = Path("./cgrf_psf_triplet_out")
+
+    # --- Three parameter combinations (edit these 3 lines to match your figure) ---
+    # Each item: (name, ksize, sigma_c, mu, sigma2, seed)
+    CONFIGS = [
+        ("weak",   9,  1.0, 0.6, 0.09,  1),
+        ("medium", 15, 2.5, 1.2, 0.36,  2),
+        ("strong", 21, 4.0, 2.0, 1.00,  3),
+    ]
+
+    psfs = []
+    titles = []
+
+    for name, ksize, sigma_c, mu, sigma2, seed in CONFIGS:
+        psf, dbg = generate_cgrf_psf(
+            mu=mu, sigma2=sigma2, ksize=ksize, sigma_c=sigma_c,
+            seed=seed, return_debug=True
+        )
+
+        basename = f"cgrf_{name}_k{ksize}_sc{sigma_c}_mu{mu}_s2{sigma2}_seed{seed}"
+        save_psf(psf, out_dir, basename)
+
+        print(f"\n[{name.upper()}] {basename}")
+        print("[INFO] alpha =", dbg["alpha"])
+        print("[INFO] stats =", dbg["stats"])
+
+        psfs.append(psf)
+        titles.append(f"{name}\nksize={ksize}, sc={sigma_c}\nmu={mu}, s2={sigma2}")
+
+    # Optional: save a triplet montage image for comparison
+    save_triplet_montage(psfs, titles, out_dir / "psf_triplet.png")
+
+    print("\n[DONE] All PSFs saved to:", str(out_dir.resolve()))
+
+###scatter_illumination_symm.py:
+import numpy as np
+from pathlib import Path
+
+try:
+    from tqdm import tqdm
+except ImportError:
+    tqdm = lambda x: x
+
+
+# ============================================================
+# 1) FFT-based 2D convolution (full) on same-size arrays
+# ============================================================
+def conv2_full_fft(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """
+    Full convolution using FFT.
+    a: (Ha, Wa)
+    b: (Hb, Wb)
+    return: (Ha+Hb-1, Wa+Wb-1)
+    """
+    Ha, Wa = a.shape
+    Hb, Wb = b.shape
+    outH = Ha + Hb - 1
+    outW = Wa + Wb - 1
+
+    A = np.fft.fft2(a, s=(outH, outW))
+    B = np.fft.fft2(b, s=(outH, outW))
+    full = np.fft.ifft2(A * B).real
+    return full
+
+
+# ============================================================
+# 2) apply_scattering with boundary="symm" (mirror/reflect)
+#    S = conv2(pattern, psf, mode="same", boundary="symm")
+# ============================================================
+def apply_scattering_symm(pattern: np.ndarray, psf: np.ndarray) -> np.ndarray:
+    """
+    Apply scattering via convolution with symmetric (mirror/reflect) boundary.
+    pattern: (H, W) e.g. (64,64)
+    psf: (ksize, ksize), odd recommended, sum(psf)=1
+    returns: (H, W) same size
+    """
+    pattern = pattern.astype(np.float64)
+    psf = psf.astype(np.float64)
+
+    kh, kw = psf.shape
+    if kh % 2 == 0 or kw % 2 == 0:
+        raise ValueError("PSF size should be odd in both dimensions for clean 'same' alignment.")
+
+    pad_y = kh // 2
+    pad_x = kw // 2
+
+    # --- symmetric boundary: reflect about the edge (no repeated edge pixel)
+    # This is the common "symm-like" mirror extension in image processing.
+    padded = np.pad(pattern, ((pad_y, pad_y), (pad_x, pad_x)), mode="reflect")
+
+    # full convolution of padded with psf
+    full = conv2_full_fft(padded, psf)
+
+    # crop to get "same" output relative to padded input
+    # For full conv, the top-left of 'valid alignment' is at (kh-1, kw-1)
+    start_y = kh - 1
+    start_x = kw - 1
+    H, W = pattern.shape
+    out = full[start_y:start_y + padded.shape[0], start_x:start_x + padded.shape[1]]
+
+    # Now crop back to original pattern size (remove padding region)
+    out_same = out[pad_y:pad_y + H, pad_x:pad_x + W]
+    return out_same
+
+
+# ============================================================
+# 3) Batch convolution for all Hadamard patterns
+# ============================================================
+def compute_scattered_illumination(
+    patterns_plus: np.ndarray,
+    patterns_minus: np.ndarray,
+    psf: np.ndarray,
+    max_patterns: int | None = None,
+    verbose: bool = True
+):
+    """
+    Compute S_k^+ = P_k^+ ⊗ h, S_k^- = P_k^- ⊗ h for a batch of patterns.
+
+    patterns_plus/minus: (K, H, W) in {0,1}
+    psf: (ksize, ksize)
+    max_patterns: optionally limit K for quick test (e.g., 200)
+    return:
+        S_plus, S_minus : (K, H, W) float64
+    """
+    K, H, W = patterns_plus.shape
+    assert patterns_minus.shape == (K, H, W)
+
+    if max_patterns is not None:
+        K_use = min(K, int(max_patterns))
+    else:
+        K_use = K
+
+    S_plus = np.zeros((K_use, H, W), dtype=np.float64)
+    S_minus = np.zeros((K_use, H, W), dtype=np.float64)
+
+    it = range(K_use)
+    if verbose:
+        it = tqdm(it)
+
+    for k in it:
+        S_plus[k] = apply_scattering_symm(patterns_plus[k], psf)
+        S_minus[k] = apply_scattering_symm(patterns_minus[k], psf)
+
+    return S_plus, S_minus
+
+
+# ============================================================
+# 4) Main: load patterns + load one PSF + compute scattered illumination
+# ============================================================
+def main():
+    # ----------- input paths -----------
+    hadamard_npz = Path("./hadamard64_diff/hadamard64_diff_patterns.npz")
+    # 你从 cgrf_psf_triplet_out 里选一个 npz（weak/medium/strong 任意）
+    psf_npz = Path("./cgrf_psf_triplet_out/cgrf_weak_k9_sc1.0_mu0.6_s20.09_seed1.npz")
+
+    # ----------- output -----------
+    out_dir = Path("./scattered_illum_out")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_npz = out_dir / "scattered_illumination_symm.npz"
+
+    # ----------- load hadamard patterns -----------
+    if not hadamard_npz.exists():
+        raise FileNotFoundError(f"Hadamard patterns not found: {hadamard_npz.resolve()}")
+    data = np.load(hadamard_npz, allow_pickle=False)
+    patterns_plus = data["patterns_plus"]   # (K,64,64) uint8
+    patterns_minus = data["patterns_minus"] # (K,64,64) uint8
+    Nx = int(data["Nx"])
+    Ny = int(data["Ny"])
+
+    # ----------- load psf -----------
+    if not psf_npz.exists():
+        raise FileNotFoundError(f"PSF not found: {psf_npz.resolve()}")
+    psf_data = np.load(psf_npz, allow_pickle=False)
+    psf = psf_data["psf"].astype(np.float64)
+
+    # sanity checks
+    if np.any(psf < -1e-12):
+        print("[WARN] PSF has negative values (should be nonnegative).")
+    psf_sum = float(psf.sum())
+    print("[INFO] PSF sum =", psf_sum)
+    if abs(psf_sum - 1.0) > 1e-6:
+        print("[WARN] PSF not normalized. Renormalizing now.")
+        psf = psf / (psf_sum + 1e-12)
+
+    print("[INFO] patterns_plus shape:", patterns_plus.shape)
+    print("[INFO] patterns_minus shape:", patterns_minus.shape)
+    print("[INFO] Nx, Ny:", Nx, Ny)
+    print("[INFO] psf shape:", psf.shape)
+
+    # ----------- compute scattered illumination -----------
+    # 建议先用 max_patterns=200 快速验证，再跑全量 K
+    S_plus, S_minus = compute_scattered_illumination(
+        patterns_plus, patterns_minus, psf,
+        max_patterns=1024,  # <- 验证通过后改成 None 跑全量
+        verbose=True
+    )
+
+    # ----------- save result -----------
+    np.savez_compressed(
+        out_npz,
+        S_plus=S_plus,
+        S_minus=S_minus,
+        psf=psf,
+        hadamard_source=str(hadamard_npz),
+        psf_source=str(psf_npz),
+        boundary="symm(reflect)",
+        mode="same",
+        Nx=Nx, Ny=Ny
+    )
+
+    print("[DONE] Scattered illumination saved to:", out_npz.resolve())
+
+    # quick energy sanity check on one pattern
+    k0 = 0
+    in_sum = float(patterns_plus[k0].sum())
+    out_sum = float(S_plus[k0].sum())
+    print(f"[CHECK] k={k0} input sum={in_sum:.3f}, output sum={out_sum:.3f} (symm boundary ~ energy preserved)")
+
+
+if __name__ == "__main__":
+    main()
+
+###datasets_loader.py:
+import os
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+from dataclasses import dataclass
+from typing import Dict, Tuple, Optional
+
+import torch
+from torch.utils.data import DataLoader, random_split
+from torchvision import datasets, transforms
+
+
+@dataclass
+class SplitDatasets:
+    train: torch.utils.data.Dataset
+    val: torch.utils.data.Dataset
+    test: torch.utils.data.Dataset
+    num_classes: int
+
+
+def _make_gray64_transform(from_rgb: bool) -> transforms.Compose:
+    """
+    Ensure output: Gray (1 channel) + 64x64 + float tensor in [0,1]
+    """
+    ops = [transforms.Resize((64, 64))]
+    if from_rgb:
+        ops.append(transforms.Grayscale(num_output_channels=1))
+    # MNIST is already grayscale, so from_rgb=False is fine
+    ops.append(transforms.ToTensor())
+    return transforms.Compose(ops)
+
+
+def _split_train_val(
+    full_train_ds: torch.utils.data.Dataset,
+    train_len: int,
+    val_len: int,
+    seed: int = 42
+) -> Tuple[torch.utils.data.Dataset, torch.utils.data.Dataset]:
+    assert train_len + val_len == len(full_train_ds), "train_len + val_len must equal full train size."
+    g = torch.Generator().manual_seed(seed)
+    train_ds, val_ds = random_split(full_train_ds, [train_len, val_len], generator=g)
+    return train_ds, val_ds
+
+
+def get_mnist(root: str, seed: int = 42) -> SplitDatasets:
+    tfm = _make_gray64_transform(from_rgb=False)
+    train_full = datasets.MNIST(root=root, train=True, download=False, transform=tfm)
+    test = datasets.MNIST(root=root, train=False, download=False, transform=tfm)
+
+    # 60k -> 55k/5k
+    train, val = _split_train_val(train_full, 55000, 5000, seed=seed)
+    return SplitDatasets(train=train, val=val, test=test, num_classes=10)
+
+
+def get_cifar10(root: str, seed: int = 42) -> SplitDatasets:
+    tfm = _make_gray64_transform(from_rgb=True)
+    train_full = datasets.CIFAR10(root=root, train=True, download=False, transform=tfm)
+    test = datasets.CIFAR10(root=root, train=False, download=False, transform=tfm)
+
+    # 50k -> 45k/5k
+    train, val = _split_train_val(train_full, 45000, 5000, seed=seed)
+    return SplitDatasets(train=train, val=val, test=test, num_classes=10)
+
+
+def get_cifar100(root: str, seed: int = 42) -> SplitDatasets:
+    tfm = _make_gray64_transform(from_rgb=True)
+    train_full = datasets.CIFAR100(root=root, train=True, download=False, transform=tfm)
+    test = datasets.CIFAR100(root=root, train=False, download=False, transform=tfm)
+
+    # 50k -> 45k/5k
+    train, val = _split_train_val(train_full, 45000, 5000, seed=seed)
+    return SplitDatasets(train=train, val=val, test=test, num_classes=100)
+
+
+def get_tiny_imagenet(root: str, seed: int = 42, train_ratio: float = 0.9) -> SplitDatasets:
+    """
+    Tiny-ImageNet:
+      - train folder has labels
+      - val folder has labels AFTER you run prepare_tiny_imagenet_val.py
+      - test folder usually has NO labels -> not used as test here
+    We create test split by taking (1-train_ratio) from train.
+    """
+    tiny_root = os.path.join(root, "tiny-imagenet-200")
+    train_dir = os.path.join(tiny_root, "train")
+    val_dir = os.path.join(tiny_root, "val")
+
+    if not os.path.isdir(train_dir) or not os.path.isdir(val_dir):
+        raise FileNotFoundError(f"Tiny-ImageNet folders not found under: {tiny_root}")
+
+    # already 64x64, only Gray + ToTensor needed
+    tfm = transforms.Compose([
+        transforms.Grayscale(num_output_channels=1),
+        transforms.ToTensor(),
+    ])
+
+    full_train = datasets.ImageFolder(root=train_dir, transform=tfm)
+    val = datasets.ImageFolder(root=val_dir, transform=tfm)
+
+    n = len(full_train)  # should be 100000
+    n_train = int(n * train_ratio)
+    n_test = n - n_train
+
+    g = torch.Generator().manual_seed(seed)
+    train, test = random_split(full_train, [n_train, n_test], generator=g)
+
+    return SplitDatasets(train=train, val=val, test=test, num_classes=len(full_train.classes))
+
+
+def make_loaders(
+    splits: SplitDatasets,
+    batch_size: int = 64,
+    num_workers: int = 2
+) -> Dict[str, DataLoader]:
+    train_loader = DataLoader(splits.train, batch_size=batch_size, shuffle=True,
+                              num_workers=num_workers, pin_memory=False)
+    val_loader = DataLoader(splits.val, batch_size=batch_size, shuffle=False,
+                            num_workers=num_workers, pin_memory=False)
+    test_loader = DataLoader(splits.test, batch_size=batch_size, shuffle=False,
+                             num_workers=num_workers, pin_memory=False)
+    return {"train": train_loader, "val": val_loader, "test": test_loader}
+
+
+def get_dataset_and_loaders(
+    name: str,
+    root: str,
+    batch_size: int = 64,
+    num_workers: int = 2,
+    seed: int = 42
+) -> Tuple[SplitDatasets, Dict[str, DataLoader]]:
+    name = name.lower()
+    if name == "mnist":
+        splits = get_mnist(root, seed=seed)
+    elif name in ["cifar10", "cifar-10"]:
+        splits = get_cifar10(root, seed=seed)
+    elif name in ["cifar100", "cifar-100"]:
+        splits = get_cifar100(root, seed=seed)
+    elif name in ["tiny", "tiny-imagenet", "tiny_imagenet"]:
+        splits = get_tiny_imagenet(root, seed=seed)
+    else:
+        raise ValueError(f"Unknown dataset name: {name}")
+
+    loaders = make_loaders(splits, batch_size=batch_size, num_workers=num_workers)
+    return splits, loaders
+
+
+if __name__ == "__main__":
+    # Example quick check
+    root = r"E:\B0B1\data\datasets"
+    for ds_name in ["mnist", "cifar10", "cifar100", "tiny"]:
+        splits, loaders = get_dataset_and_loaders(ds_name, root, batch_size=64, num_workers=2, seed=42)
+        x, y = next(iter(loaders["train"]))
+        print(ds_name, "train batch:", x.shape, y.shape, "num_classes:", splits.num_classes)
+        assert x.shape[1:] == (1, 64, 64)
+
+###generate_bucket_pipeline.py:
+import os
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+
+import sys
+from pathlib import Path
+import argparse
+import json
+import time
+import numpy as np
+import torch
+
+# ---------- make imports work ----------
+THIS_DIR = Path(__file__).resolve().parent              # E:\B0B1\data
+DATASETS_DIR = THIS_DIR / "datasets"                   # E:\B0B1\data\datasets
+sys.path.insert(0, str(DATASETS_DIR))
+
+from datasets_loader import get_dataset_and_loaders
+
+
+# --------------------------
+# Noise presets (paper-friendly)
+# --------------------------
+NOISE_PRESETS = {
+    "clean": {
+        "sigma_g": 0.0,
+        "b0": 0.0,
+        "b_drift_std": 0.0,
+        "alpha": 0.0,          # 0 disables Poisson
+        "sigma_r": 0.0,
+        "quant_bits": 0,
+    },
+    "noisy_low": {
+        "sigma_g": 0.005,
+        "b0": 0.0,             # keep very small; you can set e.g. 1e-4 later
+        "b_drift_std": 0.0,
+        "alpha": 5e4,
+        "sigma_r": 0.0,        # "very small" -> start with 0; tune to e.g. 1e-4 * mean(B)
+        "quant_bits": 0,
+    },
+    "noisy_mid": {
+        "sigma_g": 0.01,
+        "b0": 0.0,
+        "b_drift_std": 0.0,
+        "alpha": 1e4,
+        "sigma_r": 0.0,        # "medium" -> tune later if you need
+        "quant_bits": 0,
+    },
+    "noisy_high": {
+        "sigma_g": 0.02,
+        "b0": 0.0,
+        "b_drift_std": 0.0,
+        "alpha": 2e3,
+        "sigma_r": 0.0,        # "larger" -> tune later if you need
+        "quant_bits": 0,
+    }
+}
+
+
+def _apply_noise(
+    Bp: np.ndarray, Bm: np.ndarray,
+    rng: np.random.Generator,
+    sigma_g: float,
+    b0: float,
+    b_drift_std: float,
+    alpha: float,
+    sigma_r: float,
+    quant_bits: int
+):
+    """
+    Measurement noise model:
+      gain drift per frame (per k),
+      background + optional drift (per k),
+      Poisson shot noise (counts),
+      Gaussian read noise,
+      optional quantization.
+    """
+    B, K = Bp.shape
+
+    # 1) gain drift per frame (same for all samples in a frame)
+    if sigma_g > 0:
+        g_plus = rng.normal(1.0, sigma_g, size=(K,)).astype(np.float32)
+        g_minus = rng.normal(1.0, sigma_g, size=(K,)).astype(np.float32)
+        Bp *= g_plus[None, :]
+        Bm *= g_minus[None, :]
+
+    # 2) background + drift
+    if b0 != 0.0 or b_drift_std != 0.0:
+        if b_drift_std > 0:
+            drift_plus = rng.normal(0.0, b_drift_std, size=(K,)).astype(np.float32)
+            drift_minus = rng.normal(0.0, b_drift_std, size=(K,)).astype(np.float32)
+        else:
+            drift_plus = 0.0
+            drift_minus = 0.0
+        Bp += (b0 + drift_plus)[None, :]
+        Bm += (b0 + drift_minus)[None, :]
+
+    # 3) shot noise (Poisson)
+    if alpha and alpha > 0:
+        lam_p = np.clip(Bp * alpha, 0.0, None)
+        lam_m = np.clip(Bm * alpha, 0.0, None)
+        Cp = rng.poisson(lam=lam_p).astype(np.float32)
+        Cm = rng.poisson(lam=lam_m).astype(np.float32)
+        Bp = Cp / alpha
+        Bm = Cm / alpha
+
+    # 4) read noise
+    if sigma_r > 0:
+        Bp += rng.normal(0.0, sigma_r, size= Bp.shape).astype(np.float32)
+        Bm += rng.normal(0.0, sigma_r, size= Bm.shape).astype(np.float32)
+
+    # 5) quantization
+    if quant_bits and quant_bits > 0:
+        maxv = float(max(Bp.max(), Bm.max(), 1e-12))
+        levels = (2 ** quant_bits) - 1
+        Bp = np.round(np.clip(Bp, 0.0, maxv) / maxv * levels) / levels * maxv
+        Bm = np.round(np.clip(Bm, 0.0, maxv) / maxv * levels) / levels * maxv
+
+    return Bp.astype(np.float32), Bm.astype(np.float32)
+
+
+def _compute_bucket_batch(O: np.ndarray, S_plus_flat: np.ndarray, S_minus_flat: np.ndarray):
+    """
+    O: (B,64,64) float32 in [0,1]
+    S_*_flat: (K,4096) float32
+    return Bp,Bm: (B,K)
+    """
+    B = O.shape[0]
+    O_flat = O.reshape(B, -1).astype(np.float32)
+    Bp = O_flat @ S_plus_flat.T
+    Bm = O_flat @ S_minus_flat.T
+    return Bp.astype(np.float32), Bm.astype(np.float32)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+
+    ap.add_argument("--dataset", required=True, choices=["mnist", "cifar10", "cifar100", "tiny"])
+    ap.add_argument("--data_root", default=r"E:\B0B1\data\datasets")
+
+    ap.add_argument("--illum_npz", required=True)
+    ap.add_argument("--K", type=int, required=True, choices=[1024, 2048, 4095])
+    ap.add_argument("--scatter_tag", type=str, required=True, choices=["weak", "medium", "strong"])
+
+    ap.add_argument("--noise", type=str, default="clean",
+                    choices=["clean", "noisy_low", "noisy_mid", "noisy_high"])
+    ap.add_argument("--seed", type=int, default=42)
+
+    ap.add_argument("--batch_size", type=int, default=64)
+    ap.add_argument("--num_workers", type=int, default=2)
+
+    ap.add_argument("--eta", type=float, default=1.0, help="Global illumination scale.")
+
+    # output control
+    ap.add_argument("--save_pair", action="store_true",
+                    help="If set, save B_plus and B_minus. Otherwise only save B_diff.")
+    ap.add_argument("--out_root", default=r"E:\B0B1\data\bucket_out")
+
+    ap.add_argument("--shard_size", type=int, default=2000)
+
+    args = ap.parse_args()
+
+    # --------- load illumination ----------
+    illum = np.load(args.illum_npz, allow_pickle=False)
+    S_plus = illum["S_plus"]
+    S_minus = illum["S_minus"]
+    K_total = S_plus.shape[0]
+    K_use = min(args.K, K_total)
+
+    # numerical safety: clip tiny negatives from FFT
+    S_plus = np.clip(S_plus[:K_use], 0.0, None).astype(np.float32) * float(args.eta)
+    S_minus = np.clip(S_minus[:K_use], 0.0, None).astype(np.float32) * float(args.eta)
+
+    S_plus_flat = S_plus.reshape(K_use, -1)
+    S_minus_flat = S_minus.reshape(K_use, -1)
+
+    # --------- dataset loader (train) ----------
+    splits, loaders = get_dataset_and_loaders(
+        args.dataset,
+        root=args.data_root,
+        batch_size=args.batch_size,
+        num_workers=args.num_workers,
+        seed=args.seed
+    )
+    train_loader = loaders["train"]
+    n_train = len(splits.train)
+
+    # --------- noise params ----------
+    noise_cfg = NOISE_PRESETS[args.noise].copy()
+
+    rng = np.random.default_rng(args.seed)
+
+    # --------- output directory ----------
+    out_dir = Path(args.out_root) / args.dataset / f"K{K_use}" / args.scatter_tag / args.noise
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # --------- meta record ----------
+    meta = {
+        "created_time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "dataset": args.dataset,
+        "data_root": args.data_root,
+        "illum_npz": args.illum_npz,
+        "scatter_tag": args.scatter_tag,
+        "K_use": K_use,
+        "eta": float(args.eta),
+        "save_pair": bool(args.save_pair),
+        "seed": int(args.seed),
+        "batch_size": int(args.batch_size),
+        "shard_size": int(args.shard_size),
+        "noise_name": args.noise,
+        "noise_params": noise_cfg,
+        "notes": [
+            "O is grayscale 1x64x64 in [0,1] from datasets_loader.py",
+            "Bucket model: B = sum(O * S) per pattern; B_diff = B_plus - B_minus",
+            "S_plus/S_minus are clipped to remove tiny FFT negatives",
+        ],
+        "np_versions": {
+            "numpy": np.__version__,
+            "torch": torch.__version__,
+        }
+    }
+    (out_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    # --------- shard buffers ----------
+    shard_size = int(args.shard_size)
+    buf = {"Bd": [], "y": []}
+    if args.save_pair:
+        buf["Bp"] = []
+        buf["Bm"] = []
+
+    shard_id = 0
+    total_written = 0
+
+    def flush():
+        nonlocal shard_id, total_written
+        if len(buf["Bd"]) == 0:
+            return
+        Bd = np.concatenate(buf["Bd"], axis=0)
+        y = np.concatenate(buf["y"], axis=0)
+
+        save_dict = {"B_diff": Bd, "y": y}
+        if args.save_pair:
+            save_dict["B_plus"] = np.concatenate(buf["Bp"], axis=0)
+            save_dict["B_minus"] = np.concatenate(buf["Bm"], axis=0)
+
+        out_path = out_dir / f"{args.dataset}_K{K_use}_{args.scatter_tag}_{args.noise}_shard{shard_id:04d}.npz"
+        np.savez_compressed(out_path, **save_dict)
+
+        total_written += Bd.shape[0]
+        print(f"[SAVE] {out_path.name}  samples={Bd.shape[0]}  total={total_written}/{n_train}")
+
+        shard_id += 1
+        for k in buf.keys():
+            buf[k].clear()
+
+    print(f"[INFO] Start: dataset={args.dataset}, K={K_use}, scatter={args.scatter_tag}, noise={args.noise}, save_pair={args.save_pair}")
+    print(f"[INFO] illum={args.illum_npz}")
+    print(f"[INFO] out_dir={out_dir}")
+
+    for x, y in train_loader:
+        # x: (B,1,64,64) -> (B,64,64)
+        O = x.squeeze(1).cpu().numpy().astype(np.float32)
+        y = y.cpu().numpy().astype(np.int64)
+
+        Bp, Bm = _compute_bucket_batch(O, S_plus_flat, S_minus_flat)
+
+        if args.noise != "clean":
+            Bp, Bm = _apply_noise(
+                Bp, Bm, rng=rng,
+                sigma_g=float(noise_cfg["sigma_g"]),
+                b0=float(noise_cfg["b0"]),
+                b_drift_std=float(noise_cfg["b_drift_std"]),
+                alpha=float(noise_cfg["alpha"]),
+                sigma_r=float(noise_cfg["sigma_r"]),
+                quant_bits=int(noise_cfg["quant_bits"]),
+            )
+
+        Bd = (Bp - Bm).astype(np.float32)
+
+        buf["Bd"].append(Bd)
+        buf["y"].append(y)
+        if args.save_pair:
+            buf["Bp"].append(Bp)
+            buf["Bm"].append(Bm)
+
+        cur = sum(arr.shape[0] for arr in buf["Bd"])
+        if cur >= shard_size:
+            flush()
+
+    flush()
+    print("[DONE] Bucket signals generated.")
+    print(f"[DONE] Output: {out_dir}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+# Role
+你是一位计算成像（Computational Imaging）与 PyTorch 深度学习架构专家。
+
+# Task
+请基于我提供的参考代码，重构 `src/data.py` 中的 `BucketDataset` 类。
+目前的 `src/data.py` 只是一个占位符，我需要将其修改为**基于物理模型的在线仿真（On-the-fly Physics Simulation）加载器**。
+
+# Goal
+训练任务是 $b_{real} \rightarrow b_{clean}$ 的去散射/去噪映射。
+为了保证模型对“不同噪声统计”的鲁棒性，我们需要在 `__getitem__` 中动态合成桶信号，而不是读取预生成的静态文件。
+
+# Implementation Requirements
+
+1.  **初始化 (`__init__`)**:
+    *   接收 `dataset_name` (e.g., 'mnist') 和 `split` ('train'/'val')。
+    *   利用 `datasets_loader.py` 中的 `get_dataset_and_loaders` 获取基础图像数据集（Ground Truth Images）。
+    *   加载预计算的光场文件：
+        *   `hadamard_npz`: 提供干净照明模式 $P$。
+        *   `scatter_illumination_symm.npz`: 提供散射照明模式 $S$。
+    *   **矩阵化处理**: 将 $P$ 和 $S$ 预处理为差分矩阵 $(P^+ - P^-)$ 和 $(S^+ - S^-)$，并 Flatten 为 $(K, 4096)$ 的形状常驻内存（若显存允许，可设选项转为 GPU Tensor）。
+
+2.  **实时物理仿真 (`__getitem__`)**:
+    *   从基础图像数据集中获取一张图像 $O$ (1x64x64)，展平为 $(4096, 1)$。
+    *   **计算桶信号**:
+        *   $b_{clean} = P_{diff} \cdot O$
+        *   $b_{scat} = S_{diff} \cdot O$ (模拟光通过散射介质)
+    *   **动态噪声注入 (关键)**:
+        *   参考 `generate_bucket_pipeline.py` 中的 `_apply_noise` 函数逻辑。
+        *   **不要**使用固定的噪声参数。请根据 `cfg` 中定义的范围（如 `mu_range`, `sigma_range`），在每次读取数据时**随机采样**噪声参数（如 Read Noise $\sigma_r$, Shot Noise $\alpha$ 等）。
+        *   计算 $b_{real} = \text{ApplyNoise}(b_{scat})$。
+
+3.  **返回值**:
+    *   返回字典：`{'b_real': Tensor, 'b_clean': Tensor, 'gt_image': Tensor, 'noise_stats': Tensor}`。
+
+# Input Code Context
+
+**1. 待修改的 src/data.py**:
+[
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+class BucketDataset(Dataset):
+    def __init__(self, cfg, split="train"):
+        self.cfg = cfg
+        self.split = split
+        self.mode = cfg["data"]["mode"]
+        self.M = cfg["data"]["M"]
+
+        if self.mode == "npy":
+            # TODO: load npy paths from cfg
+            pass
+        else:
+            self.size = cfg["data"]["train_size"] if split == "train" else cfg["data"]["val_size"]
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self, idx):
+        if self.mode == "simulate":
+            # TODO: replace with your simulation
+            M = self.M
+            mu = np.random.uniform(*self.cfg["data"]["mu_range"])
+            sigma = np.random.uniform(*self.cfg["data"]["sigma_range"])
+            logvar = np.log(sigma**2 + 1e-12)
+
+            # placeholder demo
+            b_clean = np.random.randn(M).astype(np.float32)
+            noise = (mu + sigma * np.random.randn(M)).astype(np.float32)
+            b_real = b_clean + noise
+
+            return {
+                "b_real": torch.from_numpy(b_real),
+                "b_clean": torch.from_numpy(b_clean),
+                "mu": torch.tensor([mu], dtype=torch.float32),
+                "logvar": torch.tensor([logvar], dtype=torch.float32),
+            }
+        else:
+            # TODO: read from npy
+            raise NotImplementedError
+]
+
+**2. 物理与噪声逻辑参考 (generate_bucket_pipeline.py)**:
+[
+import os
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+
+import sys
+from pathlib import Path
+import argparse
+import json
+import time
+import numpy as np
+import torch
+
+# ---------- make imports work ----------
+THIS_DIR = Path(__file__).resolve().parent              # E:\B0B1\data
+DATASETS_DIR = THIS_DIR / "datasets"                   # E:\B0B1\data\datasets
+sys.path.insert(0, str(DATASETS_DIR))
+
+from datasets_loader import get_dataset_and_loaders
+
+
+# --------------------------
+# Noise presets (paper-friendly)
+# --------------------------
+NOISE_PRESETS = {
+    "clean": {
+        "sigma_g": 0.0,
+        "b0": 0.0,
+        "b_drift_std": 0.0,
+        "alpha": 0.0,          # 0 disables Poisson
+        "sigma_r": 0.0,
+        "quant_bits": 0,
+    },
+    "noisy_low": {
+        "sigma_g": 0.005,
+        "b0": 0.0,             # keep very small; you can set e.g. 1e-4 later
+        "b_drift_std": 0.0,
+        "alpha": 5e4,
+        "sigma_r": 0.0,        # "very small" -> start with 0; tune to e.g. 1e-4 * mean(B)
+        "quant_bits": 0,
+    },
+    "noisy_mid": {
+        "sigma_g": 0.01,
+        "b0": 0.0,
+        "b_drift_std": 0.0,
+        "alpha": 1e4,
+        "sigma_r": 0.0,        # "medium" -> tune later if you need
+        "quant_bits": 0,
+    },
+    "noisy_high": {
+        "sigma_g": 0.02,
+        "b0": 0.0,
+        "b_drift_std": 0.0,
+        "alpha": 2e3,
+        "sigma_r": 0.0,        # "larger" -> tune later if you need
+        "quant_bits": 0,
+    }
+}
+
+
+def _apply_noise(
+    Bp: np.ndarray, Bm: np.ndarray,
+    rng: np.random.Generator,
+    sigma_g: float,
+    b0: float,
+    b_drift_std: float,
+    alpha: float,
+    sigma_r: float,
+    quant_bits: int
+):
+    """
+    Measurement noise model:
+      gain drift per frame (per k),
+      background + optional drift (per k),
+      Poisson shot noise (counts),
+      Gaussian read noise,
+      optional quantization.
+    """
+    B, K = Bp.shape
+
+    # 1) gain drift per frame (same for all samples in a frame)
+    if sigma_g > 0:
+        g_plus = rng.normal(1.0, sigma_g, size=(K,)).astype(np.float32)
+        g_minus = rng.normal(1.0, sigma_g, size=(K,)).astype(np.float32)
+        Bp *= g_plus[None, :]
+        Bm *= g_minus[None, :]
+
+    # 2) background + drift
+    if b0 != 0.0 or b_drift_std != 0.0:
+        if b_drift_std > 0:
+            drift_plus = rng.normal(0.0, b_drift_std, size=(K,)).astype(np.float32)
+            drift_minus = rng.normal(0.0, b_drift_std, size=(K,)).astype(np.float32)
+        else:
+            drift_plus = 0.0
+            drift_minus = 0.0
+        Bp += (b0 + drift_plus)[None, :]
+        Bm += (b0 + drift_minus)[None, :]
+
+    # 3) shot noise (Poisson)
+    if alpha and alpha > 0:
+        lam_p = np.clip(Bp * alpha, 0.0, None)
+        lam_m = np.clip(Bm * alpha, 0.0, None)
+        Cp = rng.poisson(lam=lam_p).astype(np.float32)
+        Cm = rng.poisson(lam=lam_m).astype(np.float32)
+        Bp = Cp / alpha
+        Bm = Cm / alpha
+
+    # 4) read noise
+    if sigma_r > 0:
+        Bp += rng.normal(0.0, sigma_r, size= Bp.shape).astype(np.float32)
+        Bm += rng.normal(0.0, sigma_r, size= Bm.shape).astype(np.float32)
+
+    # 5) quantization
+    if quant_bits and quant_bits > 0:
+        maxv = float(max(Bp.max(), Bm.max(), 1e-12))
+        levels = (2 ** quant_bits) - 1
+        Bp = np.round(np.clip(Bp, 0.0, maxv) / maxv * levels) / levels * maxv
+        Bm = np.round(np.clip(Bm, 0.0, maxv) / maxv * levels) / levels * maxv
+
+    return Bp.astype(np.float32), Bm.astype(np.float32)
+
+
+def _compute_bucket_batch(O: np.ndarray, S_plus_flat: np.ndarray, S_minus_flat: np.ndarray):
+    """
+    O: (B,64,64) float32 in [0,1]
+    S_*_flat: (K,4096) float32
+    return Bp,Bm: (B,K)
+    """
+    B = O.shape[0]
+    O_flat = O.reshape(B, -1).astype(np.float32)
+    Bp = O_flat @ S_plus_flat.T
+    Bm = O_flat @ S_minus_flat.T
+    return Bp.astype(np.float32), Bm.astype(np.float32)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+
+    ap.add_argument("--dataset", required=True, choices=["mnist", "cifar10", "cifar100", "tiny"])
+    ap.add_argument("--data_root", default=r"E:\B0B1\data\datasets")
+
+    ap.add_argument("--illum_npz", required=True)
+    ap.add_argument("--K", type=int, required=True, choices=[1024, 2048, 4095])
+    ap.add_argument("--scatter_tag", type=str, required=True, choices=["weak", "medium", "strong"])
+
+    ap.add_argument("--noise", type=str, default="clean",
+                    choices=["clean", "noisy_low", "noisy_mid", "noisy_high"])
+    ap.add_argument("--seed", type=int, default=42)
+
+    ap.add_argument("--batch_size", type=int, default=64)
+    ap.add_argument("--num_workers", type=int, default=2)
+
+    ap.add_argument("--eta", type=float, default=1.0, help="Global illumination scale.")
+
+    # output control
+    ap.add_argument("--save_pair", action="store_true",
+                    help="If set, save B_plus and B_minus. Otherwise only save B_diff.")
+    ap.add_argument("--out_root", default=r"E:\B0B1\data\bucket_out")
+
+    ap.add_argument("--shard_size", type=int, default=2000)
+
+    args = ap.parse_args()
+
+    # --------- load illumination ----------
+    illum = np.load(args.illum_npz, allow_pickle=False)
+    S_plus = illum["S_plus"]
+    S_minus = illum["S_minus"]
+    K_total = S_plus.shape[0]
+    K_use = min(args.K, K_total)
+
+    # numerical safety: clip tiny negatives from FFT
+    S_plus = np.clip(S_plus[:K_use], 0.0, None).astype(np.float32) * float(args.eta)
+    S_minus = np.clip(S_minus[:K_use], 0.0, None).astype(np.float32) * float(args.eta)
+
+    S_plus_flat = S_plus.reshape(K_use, -1)
+    S_minus_flat = S_minus.reshape(K_use, -1)
+
+    # --------- dataset loader (train) ----------
+    splits, loaders = get_dataset_and_loaders(
+        args.dataset,
+        root=args.data_root,
+        batch_size=args.batch_size,
+        num_workers=args.num_workers,
+        seed=args.seed
+    )
+    train_loader = loaders["train"]
+    n_train = len(splits.train)
+
+    # --------- noise params ----------
+    noise_cfg = NOISE_PRESETS[args.noise].copy()
+
+    rng = np.random.default_rng(args.seed)
+
+    # --------- output directory ----------
+    out_dir = Path(args.out_root) / args.dataset / f"K{K_use}" / args.scatter_tag / args.noise
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # --------- meta record ----------
+    meta = {
+        "created_time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "dataset": args.dataset,
+        "data_root": args.data_root,
+        "illum_npz": args.illum_npz,
+        "scatter_tag": args.scatter_tag,
+        "K_use": K_use,
+        "eta": float(args.eta),
+        "save_pair": bool(args.save_pair),
+        "seed": int(args.seed),
+        "batch_size": int(args.batch_size),
+        "shard_size": int(args.shard_size),
+        "noise_name": args.noise,
+        "noise_params": noise_cfg,
+        "notes": [
+            "O is grayscale 1x64x64 in [0,1] from datasets_loader.py",
+            "Bucket model: B = sum(O * S) per pattern; B_diff = B_plus - B_minus",
+            "S_plus/S_minus are clipped to remove tiny FFT negatives",
+        ],
+        "np_versions": {
+            "numpy": np.__version__,
+            "torch": torch.__version__,
+        }
+    }
+    (out_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    # --------- shard buffers ----------
+    shard_size = int(args.shard_size)
+    buf = {"Bd": [], "y": []}
+    if args.save_pair:
+        buf["Bp"] = []
+        buf["Bm"] = []
+
+    shard_id = 0
+    total_written = 0
+
+    def flush():
+        nonlocal shard_id, total_written
+        if len(buf["Bd"]) == 0:
+            return
+        Bd = np.concatenate(buf["Bd"], axis=0)
+        y = np.concatenate(buf["y"], axis=0)
+
+        save_dict = {"B_diff": Bd, "y": y}
+        if args.save_pair:
+            save_dict["B_plus"] = np.concatenate(buf["Bp"], axis=0)
+            save_dict["B_minus"] = np.concatenate(buf["Bm"], axis=0)
+
+        out_path = out_dir / f"{args.dataset}_K{K_use}_{args.scatter_tag}_{args.noise}_shard{shard_id:04d}.npz"
+        np.savez_compressed(out_path, **save_dict)
+
+        total_written += Bd.shape[0]
+        print(f"[SAVE] {out_path.name}  samples={Bd.shape[0]}  total={total_written}/{n_train}")
+
+        shard_id += 1
+        for k in buf.keys():
+            buf[k].clear()
+
+    print(f"[INFO] Start: dataset={args.dataset}, K={K_use}, scatter={args.scatter_tag}, noise={args.noise}, save_pair={args.save_pair}")
+    print(f"[INFO] illum={args.illum_npz}")
+    print(f"[INFO] out_dir={out_dir}")
+
+    for x, y in train_loader:
+        # x: (B,1,64,64) -> (B,64,64)
+        O = x.squeeze(1).cpu().numpy().astype(np.float32)
+        y = y.cpu().numpy().astype(np.int64)
+
+        Bp, Bm = _compute_bucket_batch(O, S_plus_flat, S_minus_flat)
+
+        if args.noise != "clean":
+            Bp, Bm = _apply_noise(
+                Bp, Bm, rng=rng,
+                sigma_g=float(noise_cfg["sigma_g"]),
+                b0=float(noise_cfg["b0"]),
+                b_drift_std=float(noise_cfg["b_drift_std"]),
+                alpha=float(noise_cfg["alpha"]),
+                sigma_r=float(noise_cfg["sigma_r"]),
+                quant_bits=int(noise_cfg["quant_bits"]),
+            )
+
+        Bd = (Bp - Bm).astype(np.float32)
+
+        buf["Bd"].append(Bd)
+        buf["y"].append(y)
+        if args.save_pair:
+            buf["Bp"].append(Bp)
+            buf["Bm"].append(Bm)
+
+        cur = sum(arr.shape[0] for arr in buf["Bd"])
+        if cur >= shard_size:
+            flush()
+
+    flush()
+    print("[DONE] Bucket signals generated.")
+    print(f"[DONE] Output: {out_dir}")
+
+
+if __name__ == "__main__":
+    main()
+]
+
+**3. 基础数据加载参考 (datasets_loader.py)**:
+[
+import os
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+from dataclasses import dataclass
+from typing import Dict, Tuple, Optional
+
+import torch
+from torch.utils.data import DataLoader, random_split
+from torchvision import datasets, transforms
+
+
+@dataclass
+class SplitDatasets:
+    train: torch.utils.data.Dataset
+    val: torch.utils.data.Dataset
+    test: torch.utils.data.Dataset
+    num_classes: int
+
+
+def _make_gray64_transform(from_rgb: bool) -> transforms.Compose:
+    """
+    Ensure output: Gray (1 channel) + 64x64 + float tensor in [0,1]
+    """
+    ops = [transforms.Resize((64, 64))]
+    if from_rgb:
+        ops.append(transforms.Grayscale(num_output_channels=1))
+    # MNIST is already grayscale, so from_rgb=False is fine
+    ops.append(transforms.ToTensor())
+    return transforms.Compose(ops)
+
+
+def _split_train_val(
+    full_train_ds: torch.utils.data.Dataset,
+    train_len: int,
+    val_len: int,
+    seed: int = 42
+) -> Tuple[torch.utils.data.Dataset, torch.utils.data.Dataset]:
+    assert train_len + val_len == len(full_train_ds), "train_len + val_len must equal full train size."
+    g = torch.Generator().manual_seed(seed)
+    train_ds, val_ds = random_split(full_train_ds, [train_len, val_len], generator=g)
+    return train_ds, val_ds
+
+
+def get_mnist(root: str, seed: int = 42) -> SplitDatasets:
+    tfm = _make_gray64_transform(from_rgb=False)
+    train_full = datasets.MNIST(root=root, train=True, download=False, transform=tfm)
+    test = datasets.MNIST(root=root, train=False, download=False, transform=tfm)
+
+    # 60k -> 55k/5k
+    train, val = _split_train_val(train_full, 55000, 5000, seed=seed)
+    return SplitDatasets(train=train, val=val, test=test, num_classes=10)
+
+
+def get_cifar10(root: str, seed: int = 42) -> SplitDatasets:
+    tfm = _make_gray64_transform(from_rgb=True)
+    train_full = datasets.CIFAR10(root=root, train=True, download=False, transform=tfm)
+    test = datasets.CIFAR10(root=root, train=False, download=False, transform=tfm)
+
+    # 50k -> 45k/5k
+    train, val = _split_train_val(train_full, 45000, 5000, seed=seed)
+    return SplitDatasets(train=train, val=val, test=test, num_classes=10)
+
+
+def get_cifar100(root: str, seed: int = 42) -> SplitDatasets:
+    tfm = _make_gray64_transform(from_rgb=True)
+    train_full = datasets.CIFAR100(root=root, train=True, download=False, transform=tfm)
+    test = datasets.CIFAR100(root=root, train=False, download=False, transform=tfm)
+
+    # 50k -> 45k/5k
+    train, val = _split_train_val(train_full, 45000, 5000, seed=seed)
+    return SplitDatasets(train=train, val=val, test=test, num_classes=100)
+
+
+def get_tiny_imagenet(root: str, seed: int = 42, train_ratio: float = 0.9) -> SplitDatasets:
+    """
+    Tiny-ImageNet:
+      - train folder has labels
+      - val folder has labels AFTER you run prepare_tiny_imagenet_val.py
+      - test folder usually has NO labels -> not used as test here
+    We create test split by taking (1-train_ratio) from train.
+    """
+    tiny_root = os.path.join(root, "tiny-imagenet-200")
+    train_dir = os.path.join(tiny_root, "train")
+    val_dir = os.path.join(tiny_root, "val")
+
+    if not os.path.isdir(train_dir) or not os.path.isdir(val_dir):
+        raise FileNotFoundError(f"Tiny-ImageNet folders not found under: {tiny_root}")
+
+    # already 64x64, only Gray + ToTensor needed
+    tfm = transforms.Compose([
+        transforms.Grayscale(num_output_channels=1),
+        transforms.ToTensor(),
+    ])
+
+    full_train = datasets.ImageFolder(root=train_dir, transform=tfm)
+    val = datasets.ImageFolder(root=val_dir, transform=tfm)
+
+    n = len(full_train)  # should be 100000
+    n_train = int(n * train_ratio)
+    n_test = n - n_train
+
+    g = torch.Generator().manual_seed(seed)
+    train, test = random_split(full_train, [n_train, n_test], generator=g)
+
+    return SplitDatasets(train=train, val=val, test=test, num_classes=len(full_train.classes))
+
+
+def make_loaders(
+    splits: SplitDatasets,
+    batch_size: int = 64,
+    num_workers: int = 2
+) -> Dict[str, DataLoader]:
+    train_loader = DataLoader(splits.train, batch_size=batch_size, shuffle=True,
+                              num_workers=num_workers, pin_memory=False)
+    val_loader = DataLoader(splits.val, batch_size=batch_size, shuffle=False,
+                            num_workers=num_workers, pin_memory=False)
+    test_loader = DataLoader(splits.test, batch_size=batch_size, shuffle=False,
+                             num_workers=num_workers, pin_memory=False)
+    return {"train": train_loader, "val": val_loader, "test": test_loader}
+
+
+def get_dataset_and_loaders(
+    name: str,
+    root: str,
+    batch_size: int = 64,
+    num_workers: int = 2,
+    seed: int = 42
+) -> Tuple[SplitDatasets, Dict[str, DataLoader]]:
+    name = name.lower()
+    if name == "mnist":
+        splits = get_mnist(root, seed=seed)
+    elif name in ["cifar10", "cifar-10"]:
+        splits = get_cifar10(root, seed=seed)
+    elif name in ["cifar100", "cifar-100"]:
+        splits = get_cifar100(root, seed=seed)
+    elif name in ["tiny", "tiny-imagenet", "tiny_imagenet"]:
+        splits = get_tiny_imagenet(root, seed=seed)
+    else:
+        raise ValueError(f"Unknown dataset name: {name}")
+
+    loaders = make_loaders(splits, batch_size=batch_size, num_workers=num_workers)
+    return splits, loaders
+
+
+if __name__ == "__main__":
+    # Example quick check
+    root = r"E:\B0B1\data\datasets"
+    for ds_name in ["mnist", "cifar10", "cifar100", "tiny"]:
+        splits, loaders = get_dataset_and_loaders(ds_name, root, batch_size=64, num_workers=2, seed=42)
+        x, y = next(iter(loaders["train"]))
+        print(ds_name, "train batch:", x.shape, y.shape, "num_classes:", splits.num_classes)
+        assert x.shape[1:] == (1, 64, 64)
+]
+
+**4. 配置文件结构 (cfg 假设)**:
+假设 `cfg` 包含类似 `{'data': {'noise_params': {'sigma_read_range': [0, 0.05], 'poisson_alpha_range': [1000, 50000]}}}` 的配置，请在代码中预留接口。
+
+# Constraints
+*   保持 PyTorch Dataset 的标准结构。
+*   矩阵乘法应高效，尽量利用向量化操作。
+*   确保 `b_real` 和 `b_clean` 的维度一致，方便 Loss 计算。
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+你是一名计算成像与深度学习工程专家。请基于我给出的物理成像任务与现有 PyTorch 代码（data.py / model.py / utils.py / train.py），帮我完成以下目标：评估当前训练是否有效、指出训练/验证/测试流程的缺陷与风险、给出下一步可执行的改进与测试方案，并提供必要的代码修改建议（以补丁或关键函数片段形式给出）。
+
+任务背景（必须纳入分析）
+
+我在做 bucket 信号的“去噪/去散射映射”，需要对不同散射强度/噪声统计稳健。
+
+场景：前向散射介质下的计算关联成像。
+
+照明：差分化 Hadamard 正交散斑，空间分辨率 64×64。
+
+散射介质：高斯随机场模拟；散射强度对应不同噪声均值/方差；散射通过“高斯噪声与 Hadamard 散斑卷积”实现，卷积结果作为到达物体处波前散斑。
+
+探测：桶探测器输出单像素强度信号 b。
+
+仿真可得：bclean：无前向散射干扰时的桶信号，breal：经过前向散射/噪声后的桶信号（训练集覆盖多种散射强度与噪声统计）
+
+学习任务：训练网络 fθ:breal→bclean，要求对不同散射强度（噪声均值/方差变化）稳健泛化；测试时散射高斯随机场参数可能与训练不同。
+
+你要输出的内容（按顺序输出）
+
+我现在的训练结果应该怎么看？
+
+给出必须记录/可视化的指标清单：至少包含（但不限于）训练/验证 loss、Corr、SNR/PSNR(在 bucket 维度)、残差分布、不同噪声条件分桶后的指标、对不同 scatter_domain 的分组指标。
+
+给出诊断规则：哪些现象说明过拟合、欠拟合、归一化出问题、数据泄漏、domain leakage、或 loss 权重设置不合理。
+
+指出我现有代码里的关键问题与隐患（逐点列出，越具体越好）
+必须覆盖以下方面：
+
+Dataset 在线仿真是否会造成 train/val domain 泄漏（scatter_domain、噪声采样）
+
+DataLoader 多 worker 的随机性/可复现性（我现在 rng=np.random.default_rng()）
+
+b_clean 使用 P_diff，而 b_real 来自 scatter patterns + 噪声，二者分布差异是否过大，MADNorm 是否合理
+
+训练/验证没有使用 EMA（代码里 pass），导致 best.pt 可能不是最好泛化
+
+loss 设计（Charbonnier + Corr + STFT）在 1D bucket 上是否会产生“过平滑/频域偏置”，怎么验证
+
+M_target padding/crop 对训练与推理的影响（是否引入伪信息）
+
+给出“下一步怎么做”的行动清单（必须可执行）
+至少包括：
+
+一个“快速 sanity check”流程（例如：固定一个样本/固定噪声，检查网络能否学到近似恒等映射或去噪趋势）
+
+一个“稳健泛化评估”流程：按噪声强度、噪声类型、scatter_domain 分组；以及 OOD 测试（未见过的噪声参数范围/未见过的散射 npz）
+
+一个 ablation 计划：去掉 MADNorm / 去掉 STFT / 不做 residual / 不做 FiLM / 固定噪声 vs 随机噪声
+
+对训练集覆盖范围的建议：参数采样分布（uniform vs log-uniform）、尾部分布、混合策略（curriculum）
+
+提供测试代码框架（必须给出 PyTorch 代码）
+
+新增 test.py 或在 train.py 的 --mode test 下实现：加载 best.pt，跑 test_loader
+
+输出：总体指标 + 分桶指标（按 scatter_domain、按 sigma_r、按 log10(alpha)）
+
+保存若干样本的 b_real / pred / b_clean 曲线到文件（png 或 npy），并打印 top-k 最差样本的统计
+
+输入代码
+
+我会在后续消息中粘贴现有 data.py、model.py、utils.py、train.py（你必须以它们为依据提出修改与测试方案）。
+
+输出格式要求
+
+用中文回答
+
+结构化标题：问题诊断 / 指标与可视化 / 下一步行动清单 / 测试代码 / 可选增强
+
+所有建议必须能落到具体实现（不给空泛建议）
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+你是一名计算成像与深度学习工程专家。请基于我给出的物理成像任务与现有 PyTorch 代码（data.py / model.py / utils.py / train.py），帮我完成以下目标：评估当前训练是否有效、指出训练/验证/测试流程的缺陷与风险、给出下一步可执行的改进与测试方案，并提供必要的代码修改建议（以补丁或关键函数片段形式给出）。
+
+任务背景（必须纳入分析）
+
+我在做 bucket 信号的“去噪/去散射映射”，需要对不同散射强度/噪声统计稳健。
+
+场景：前向散射介质下的计算关联成像。
+
+照明：差分化 Hadamard 正交散斑，空间分辨率 64×64。
+
+散射介质：高斯随机场模拟；散射强度对应不同噪声均值/方差；散射通过“高斯噪声与 Hadamard 散斑卷积”实现，卷积结果作为到达物体处波前散斑。
+
+探测：桶探测器输出单像素强度信号 b。
+
+仿真可得：bclean：无前向散射干扰时的桶信号
+breal：经过前向散射/噪声后的桶信号（训练集覆盖多种散射强度与噪声统计）
+
+学习任务：训练网络 fθ:breal→bclean，要求对不同散射强度（噪声均值/方差变化）稳健泛化；测试时散射高斯随机场参数可能与训练不同。
+
+你要输出的内容（按顺序输出）
+
+我现在的训练结果应该怎么看？
+
+给出必须记录/可视化的指标清单：至少包含（但不限于）训练/验证 loss、残差分布、不同噪声条件分桶后的指标、对不同 scatter_domain 的分组指标。
+
+给出诊断规则：哪些现象说明过拟合、欠拟合、归一化出问题、数据泄漏、domain leakage、或 loss 权重设置不合理。
+
+指出我现有代码里的关键问题与隐患（逐点列出，越具体越好）
+必须覆盖以下方面：
+
+Dataset 在线仿真是否会造成 train/val domain 泄漏（scatter_domain、噪声采样）
+
+DataLoader 多 worker 的随机性/可复现性（我现在 rng=np.random.default_rng()）
+
+b_clean 使用 P_diff，而 b_real 来自 scatter patterns + 噪声，二者分布差异是否过大，MADNorm 是否合理
+
+训练/验证没有使用 EMA（代码里 pass），导致 best.pt 可能不是最好泛化
+
+loss 设计（Charbonnier + Corr + STFT）在 1D bucket 上是否会产生“过平滑/频域偏置”，怎么验证
+
+M_target padding/crop 对训练与推理的影响（是否引入伪信息）
+
+给出“下一步怎么做”的行动清单（必须可执行）
+至少包括：
+
+一个“快速 sanity check”流程（例如：固定一个样本/固定噪声，检查网络能否学到近似恒等映射或去噪趋势）
+
+一个“稳健泛化评估”流程：按噪声强度、噪声类型、scatter_domain 分组；以及 OOD 测试（未见过的噪声参数范围/未见过的散射 npz）
+
+一个 ablation 计划：去掉 MADNorm / 去掉 STFT / 不做 residual / 不做 FiLM / 固定噪声 vs 随机噪声
+
+对训练集覆盖范围的建议：参数采样分布（uniform vs log-uniform）、尾部分布、混合策略（curriculum）
+
+提供测试代码框架（必须给出 PyTorch 代码）
+
+新增 test.py 或在 train.py 的 --mode test 下实现：加载 best.pt，跑 test_loader
+
+输出：总体指标 + 分桶指标（按 scatter_domain、按 sigma_r、按 log10(alpha)）
+
+保存若干样本的 b_real / pred / b_clean 曲线到文件（png 或 npy），并打印 top-k 最差样本的统计
+
+输入代码
+
+我会在后续消息中粘贴现有 data.py、model.py、utils.py、train.py（你必须以它们为依据提出修改与测试方案）。
+
+输出格式要求
+
+用中文回答
+
+结构化标题：问题诊断 / 指标与可视化 / 下一步行动清单 / 测试代码 / 可选增强
+
+所有建议必须能落到具体实现（不给空泛建议）

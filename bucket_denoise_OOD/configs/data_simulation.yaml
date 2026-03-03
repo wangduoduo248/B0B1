@@ -1,0 +1,94 @@
+data:
+
+  batch_size: 64
+  num_workers: 4
+
+  # ----------------------------------------------------------
+  # 基础数据集配置
+  # ----------------------------------------------------------
+  dataset_name: "mnist"            # mnist | cifar10
+  data_root: "E:/B0B1/generalize_data/datasets"
+
+  # ----------------------------------------------------------
+  # 测量数 / 网络输入长度
+  # ----------------------------------------------------------
+  M: 1024
+  M_target: 1024
+
+  # Hadamard / Scatter 行采样策略
+  sampling_mode: "fixed_per_run"   # "first" | "random_per_sample" | "fixed_per_run"
+  sampling_seed: 2026
+  avoid_dc: true                   # hadamard 4095 rows (DC removed)
+
+  # 全局光照强度缩放因子（影响 Poisson SNR）
+  eta: 1.0
+
+  # Dataset 内部随机（如果你在 data.py 里用 cfg["data"]["seed"] 派生 RNG）
+  # 注意：你当前 train.py 也有顶层 seed=2026；建议统一为一个种子，避免混淆
+  seed: 42
+
+  # ----------------------------------------------------------
+  # Hadamard patterns（全量 4095 rows）
+  # ----------------------------------------------------------
+  hadamard_npz: "E:/B0B1/generalize_data/hadamard64_diff/hadamard64_diff_patterns.npz"
+
+  # ----------------------------------------------------------
+  # Scatter domains：严格 OOD（按 PSF 划分 train/val/test）
+  #
+  # 你需要提前生成一个 scatter_manifest.csv：
+  #   psf_id,path,ksize,sigma_c,mu,sigma2,seed
+  # 每一行对应一个“未见过 PSF”的 domain（一个 scatter npz）
+  # ----------------------------------------------------------
+  scatter_manifest: "E:/B0B1/generalize_data/scatter/manifest.JSON"
+
+  # 严格 OOD 划分参数（保证 train/val/test PSF 互不重叠且可复现）
+  scatter_split_method: "hash"     # "hash"（推荐） | "shuffle"
+  scatter_split_seed: 2026
+  scatter_split_ratio: [0.8, 0.1, 0.1]   # train/val/test
+
+  # 调试用：限制 domain 数量（0=不限制；>0=只取前 N 个 domain）
+  scatter_max_domains: 0
+
+  # cache：PSF 多了以后建议增大，否则 IO 会炸
+  scatter_cache_max: 16
+
+  # ----------------------------------------------------------
+  # 在线动态噪声仿真参数（On-the-fly Noise Injection）
+  # ----------------------------------------------------------
+  noise_params:
+    sigma_read_log10_range: [ -4.0, -1.301 ]    # ~ [1e-4, 0.05]
+    poisson_log10_alpha_range: [3.0, 4.699]     # ~ [1e3, 5e4]
+    gain_sigma_range: [0.0, 0.02]
+    bg_c_range: [0.0, 0.01]
+
+# ------------------------------------------------------------
+# 全局训练复现性控制（train.py 用这两个）
+# ------------------------------------------------------------
+seed: 2026
+deterministic: false
+
+model:
+  emb_dim: 128
+  depth: 4
+  base_ch: 32
+  blocks_per_stage: [2, 2, 2, 2, 2]   # depth+1
+
+train:
+  epochs: 200
+  lr: 0.001
+  weight_decay: 0.01
+  grad_clip: 1.0
+  use_madnorm: true
+  use_ema: true
+  ema_decay: 0.999
+
+loss:
+  w_char: 1.0
+  w_corr: 0.2
+  w_stft: 0.1
+  stft_windows: [256, 512, 1024]
+  w_stats: 0.0
+
+log:
+  out_dir: "runs"
+  exp_name: "sim_m1024_psfOOD"

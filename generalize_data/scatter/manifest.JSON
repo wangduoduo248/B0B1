@@ -1,0 +1,4 @@
+psf_id,path,ksize,sigma_c,mu,sigma2,seed
+000001,E:/B0B1/generalize_data/scattered_illum_out/4095/randomized/psf_000001/scattered_illumination_symm.npz,15,2.1,1.1,0.22,123
+000002,E:/B0B1/generalize_data/scattered_illum_out/4095/randomized/psf_000002/scattered_illumination_symm.npz,21,4.2,2.0,0.95,456
+...

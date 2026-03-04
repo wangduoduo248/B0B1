@@ -457,6 +457,7 @@ def main():
     ap.add_argument("--num_workers", type=int, default=0)
     ap.add_argument("--topk", type=int, default=20)
     ap.add_argument("--save_n", type=int, default=12)
+    ap.add_argument("--use_ema", action="store_true", help="use ckpt['ema'] if available (recommended when training used EMA)")
     args = ap.parse_args()
 
     ckpt = torch.load(args.ckpt, map_location="cpu")
@@ -480,7 +481,13 @@ def main():
     )
 
     model = build_model(cfg).to(device)
-    model.load_state_dict(ckpt["model"], strict=True)
+    state_dict = ckpt.get("model")
+    if args.use_ema and ckpt.get("ema") is not None:
+        state_dict = ckpt["ema"]
+        print("[Info] Using EMA weights from ckpt['ema'].")
+    elif args.use_ema:
+        print("[Warn] --use_ema set but ckpt['ema'] is None. Using ckpt['model'].")
+    model.load_state_dict(state_dict, strict=True)
     model.eval()
 
     use_mad = cfg["train"]["use_madnorm"]

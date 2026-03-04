@@ -35,11 +35,10 @@ data:
   # ----------------------------------------------------------
   # Scatter domains：严格 OOD（按 PSF 划分 train/val/test）
   #
-  # 你需要提前生成一个 scatter_manifest.csv：
-  #   psf_id,path,ksize,sigma_c,mu,sigma2,seed
-  # 每一行对应一个“未见过 PSF”的 domain（一个 scatter npz）
+  # scatter_manifest 指向 CSV 文件，列：psf_id,path,ksize,sigma_c,mu,sigma2,seed
+  # 每一行对应一个 domain（一个 scatter npz）
   # ----------------------------------------------------------
-  scatter_manifest: "E:/B0B1/generalize_data/scatter/manifest.JSON"
+  scatter_manifest: "E:/B0B1/generalize_data/scatter/manifest.csv"
 
   # 严格 OOD 划分参数（保证 train/val/test PSF 互不重叠且可复现）
   scatter_split_method: "hash"     # "hash"（推荐） | "shuffle"

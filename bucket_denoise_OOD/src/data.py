@@ -391,11 +391,13 @@ class BucketDataset(Dataset):
         else:
             self.fixed_idxs = None
 
+        # 全局光照强度（Poisson SNR 等）
+        self.eta = float(data_cfg.get("eta", 1.0))
         # scatter cache
         self._scatter_cache = OrderedDict()
         self._scatter_cache_max = int(data_cfg.get("scatter_cache_max", 0))
 
-        print(f"[Init] K={self.K}, Npat={self.Npat}, sampling_mode={self.sampling_mode}")
+        print(f"[Init] K={self.K}, Npat={self.Npat}, sampling_mode={self.sampling_mode}, eta={self.eta}")
 
     def _get_scatter(self, domain_id: int):
         # ---- LRU cache hit ----

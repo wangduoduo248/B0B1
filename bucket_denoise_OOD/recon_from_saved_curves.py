@@ -1,5 +1,6 @@
 import os
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+import argparse
 import glob
 import numpy as np
 import torch
@@ -21,18 +22,40 @@ def save_img(path, img, title=""):
     plt.close()
 
 def main():
-    hadamard_npz = r"E:/B0B1/generalize_data/hadamard64_diff/hadamard64_diff_patterns.npz"
+    ap = argparse.ArgumentParser(description="Reconstruct images from saved curve .npy (b_real, pred, b_clean + hadamard_idx)")
+    ap.add_argument("--hadamard_npz", type=str,
+                    default=os.path.join(os.path.dirname(__file__), "..", "generalize_data", "hadamard64_diff", "hadamard64_diff_patterns.npz"),
+                    help="Path to hadamard64_diff_patterns.npz")
+    ap.add_argument("--curves_dir", type=str, default="test_outputs/curves",
+                    help="Directory containing .npy curve files (from test.py output)")
+    ap.add_argument("--out_dir", type=str, default=None,
+                    help="Output directory for recon images (default: <curves_dir>/../recon_imgs)")
+    ap.add_argument("--max_n", type=int, default=0,
+                    help="Max number of .npy files to process (0 = all)")
+    args = ap.parse_args()
+
+    hadamard_npz = os.path.abspath(args.hadamard_npz)
+    curves_dir = os.path.abspath(args.curves_dir)
+    out_dir = args.out_dir
+    if out_dir is None:
+        out_dir = os.path.join(os.path.dirname(curves_dir), "recon_imgs")
+    out_dir = os.path.abspath(out_dir)
+
+    if not os.path.isfile(hadamard_npz):
+        raise FileNotFoundError(f"Hadamard npz not found: {hadamard_npz}")
+    if not os.path.isdir(curves_dir):
+        raise FileNotFoundError(f"Curves dir not found: {curves_dir}")
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
-
-    # 加载全量 4095 行 Pdiff
-    Pdiff_full = load_hadamard_pdiff_full(hadamard_npz, hw=(64,64), device=device)
-
-    in_dir = r"test_outputs_k1024/curves"
-    out_dir = r"test_outputs_k1024/recon_imgs"
+    Pdiff_full = load_hadamard_pdiff_full(hadamard_npz, hw=(64, 64), device=device)
     os.makedirs(out_dir, exist_ok=True)
 
-    npy_files = sorted(glob.glob(os.path.join(in_dir, "*.npy")))
-    for f in npy_files[:50]:
+    npy_files = sorted(glob.glob(os.path.join(curves_dir, "*.npy")))
+    if args.max_n > 0:
+        npy_files = npy_files[: args.max_n]
+    print(f"[Info] Processing {len(npy_files)} .npy from {curves_dir} -> {out_dir}")
+
+    for f in npy_files:
         d = np.load(f, allow_pickle=True).item()
         meta = d.get("meta", {})
         idxs = meta.get("hadamard_idx", None)
@@ -58,7 +81,7 @@ def main():
         save_img(os.path.join(out_dir, base + "_pred.png"),  img_pred,  title=base+" pred")
         save_img(os.path.join(out_dir, base + "_clean.png"), img_clean, title=base+" clean")
 
-    print("Done. Saved to:", out_dir)
+    print(f"Done. Saved {len(npy_files)} samples to {out_dir}")
 
 if __name__ == "__main__":
     main()

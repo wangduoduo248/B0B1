@@ -133,13 +133,12 @@ def main():
 
             pbar.set_postfix(loss=float(L.item()))
 
-        # validate (可用 EMA 权重)
+        # validate：使用 EMA 权重计算 val_loss，用于选 best；验证后恢复训练权重
         val_loss = 0.0
-        model_eval = model
         if ema is not None:
-            # copy weights to a temp model or apply then restore（工程实现里更严谨）
-            pass
-
+            # 备份到 CPU 可避免验证阶段在 GPU 上同时保留两份参数（训练权+EMA），省显存；显存充足可改为 .clone() 留 GPU
+            model_state_before_val = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+            ema.apply_to(model)
         model.eval()
         with torch.no_grad():
             for batch in val_loader:
@@ -159,6 +158,8 @@ def main():
                   + cfg["loss"]["w_stft"] * stft(pred, y)
                 val_loss += float(L.item())
         val_loss /= len(val_loader)
+        if ema is not None:
+            model.load_state_dict(model_state_before_val, strict=True)
 
         writer.add_scalar("val/loss", val_loss, epoch)
 

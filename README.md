@@ -172,7 +172,7 @@ python -m src.test --ckpt runs/sim_m1024_psfOOD/best.pt --out_dir test_outputs
 6. **recon_from_saved_curves 路径与数量**  
    - 当前 `recon_from_saved_curves.py` 里 hadamard_npz、in_dir、out_dir 为写死路径，且只处理前 50 个 npy；建议改为命令行参数（--hadamard_npz, --curves_dir, --out_dir, --max_n），便于不同实验复用。
 
-7. **图像质量指标**  
+7. **图像质量指标**  (未完成)
    - 若需在重建图像空间评估：在 `recon_from_saved_curves.py` 或单独脚本中，对 real/pred/clean 重建图与 GT 算 PSNR/SSIM（需从 test 的 npy 或 dataset 拿到 GT），便于写论文/报告。
 
 ### 5.4 代码与可复现性
@@ -180,10 +180,10 @@ python -m src.test --ckpt runs/sim_m1024_psfOOD/best.pt --out_dir test_outputs
 8. **data.py 中 eta 从 cfg 读取**（已修复）  
    - `eta` 是全局光照强度缩放因子，在 `_get_scatter` 里会对 S_plus/S_minus 做 `* self.eta`。已在 `_load_illumination_matrices` 中增加 `self.eta = float(data_cfg.get("eta", 1.0))`，与 yaml 中 `eta: 1.0` 一致。
 
-9. **固定种子与多 worker**  
+9. **固定种子与多 worker**  （未完成）
    - 训练时若需完全可复现，注意 DataLoader 的 `generator=g` 与 `worker_init_fn=seed_worker` 已存在；Dataset 内 `self.rng = np.random.default_rng()` 不固定种子，以便多 worker 时每个样本噪声不同；若希望单 worker 可复现，可改为基于 `cfg["data"]["seed"]` 和 `worker_id` 的种子。
 
-10. **文档与引用**  
+10. **文档与引用**  （未完成）
     - 在 README 中补充：如何从零生成 Hadamard → scatter 库 → manifest → 训练 → 测试 → 重建的**完整命令示例**（含当前目录与路径假设）。  
     - 若论文/报告中使用 CGRF、Hadamard 或 NAF 结构，可在 README 或代码注释中注明引用与超参来源。
 

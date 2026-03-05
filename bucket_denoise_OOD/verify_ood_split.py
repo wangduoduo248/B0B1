@@ -2,6 +2,8 @@
 验证 OOD 划分：加载 manifest，用与 data.py 相同的 _split_domains_hash 划分 train/val/test，
 打印各集合的 psf_id 并确认三者两两无交。
 """
+import os
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 import argparse
 import sys
 from pathlib import Path

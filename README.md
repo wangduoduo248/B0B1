@@ -141,7 +141,7 @@ python -m src.test --ckpt runs/sim_m1024_psfOOD/best.pt --out_dir test_outputs
 
 ---
 
-## 五、下一步建议
+## 五、下一步建议（1234568已完成）
 
 ### 5.1 配置与数据
 
@@ -172,9 +172,14 @@ python -m src.test --ckpt runs/sim_m1024_psfOOD/best.pt --out_dir test_outputs
 6. **recon_from_saved_curves 路径与数量**  
    - 当前 `recon_from_saved_curves.py` 里 hadamard_npz、in_dir、out_dir 为写死路径，且只处理前 50 个 npy；建议改为命令行参数（--hadamard_npz, --curves_dir, --out_dir, --max_n），便于不同实验复用。
 
-7. **图像质量指标**  (未完成)
+7. **图像质量指标**  (已完成)
    - 若需在重建图像空间评估：在 `recon_from_saved_curves.py` 或单独脚本中，对 real/pred/clean 重建图与 GT 算 PSNR/SSIM（需从 test 的 npy 或 dataset 拿到 GT），便于写论文/报告。
-
+cd e:\B0B1\bucket_denoise_OOD
+python recon_from_saved_curves.py ^
+  --hadamard_npz E:/B0B1/generalize_data/hadamard64_diff/hadamard64_diff_patterns.npz ^
+  --curves_dir  test_outputs/curves ^
+  --out_dir     test_outputs/recon_imgs ^
+  --max_n       100
 ### 5.4 代码与可复现性
 
 8. **data.py 中 eta 从 cfg 读取**（已修复）  

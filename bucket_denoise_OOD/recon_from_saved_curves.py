@@ -8,11 +8,49 @@ import matplotlib.pyplot as plt
 
 from recon_hadamard import load_hadamard_pdiff_full, recon_from_bucket_torch
 
-def save_img(path, img, title=""):
+
+def _to_np(img):
     if isinstance(img, torch.Tensor):
-        im = img.squeeze().detach().cpu().numpy()
+        arr = img.detach().cpu().numpy()
     else:
-        im = img.squeeze()
+        arr = np.asarray(img)
+    return arr.squeeze().astype(np.float32)
+
+
+def psnr(img, ref, eps: float = 1e-8) -> float:
+    x = _to_np(img)
+    y = _to_np(ref)
+    mse = float(np.mean((x - y) ** 2))
+    if mse < eps:
+        return float("inf")
+    maxv = float(max(y.max(), 1.0))
+    return float(20.0 * np.log10(maxv / np.sqrt(mse + eps)))
+
+
+def ssim(img, ref, eps: float = 1e-8) -> float:
+    """
+    简化版全局 SSIM（单通道）：不做滑窗，只用整幅图的均值/方差/协方差。
+    对对比不同方法的趋势足够，若需论文级精确 SSIM 可改用 skimage.metrics.structural_similarity。
+    """
+    x = _to_np(img)
+    y = _to_np(ref)
+    mu_x = float(x.mean())
+    mu_y = float(y.mean())
+    var_x = float(((x - mu_x) ** 2).mean())
+    var_y = float(((y - mu_y) ** 2).mean())
+    cov_xy = float(((x - mu_x) * (y - mu_y)).mean())
+
+    # 假设图像范围约为 [0,1]
+    C1 = (0.01 ** 2)
+    C2 = (0.03 ** 2)
+
+    num = (2 * mu_x * mu_y + C1) * (2 * cov_xy + C2)
+    den = (mu_x ** 2 + mu_y ** 2 + C1) * (var_x + var_y + C2)
+    return float(num / (den + eps))
+
+
+def save_img(path, img, title=""):
+    im = _to_np(img)
     plt.figure()
     plt.imshow(im, cmap="gray")
     plt.title(title)
@@ -55,6 +93,9 @@ def main():
         npy_files = npy_files[: args.max_n]
     print(f"[Info] Processing {len(npy_files)} .npy from {curves_dir} -> {out_dir}")
 
+    # 统计图像域指标（以 img_clean 作为“理想重建”）
+    metrics = []
+
     for f in npy_files:
         d = np.load(f, allow_pickle=True).item()
         meta = d.get("meta", {})
@@ -76,12 +117,33 @@ def main():
         img_pred  = recon_from_bucket_torch(pred,    Pdiff, hw=(64,64), normalize="minmax")
         img_clean = recon_from_bucket_torch(b_clean, Pdiff, hw=(64,64), normalize="minmax")
 
+        # 图像域指标：以 img_clean 为 reference
+        psnr_real = psnr(img_real, img_clean)
+        psnr_pred = psnr(img_pred, img_clean)
+        ssim_real = ssim(img_real, img_clean)
+        ssim_pred = ssim(img_pred, img_clean)
+        metrics.append({
+            "psnr_real": psnr_real,
+            "psnr_pred": psnr_pred,
+            "ssim_real": ssim_real,
+            "ssim_pred": ssim_pred,
+        })
+
         base = os.path.splitext(os.path.basename(f))[0]
         save_img(os.path.join(out_dir, base + "_real.png"),  img_real,  title=base+" real")
         save_img(os.path.join(out_dir, base + "_pred.png"),  img_pred,  title=base+" pred")
         save_img(os.path.join(out_dir, base + "_clean.png"), img_clean, title=base+" clean")
 
     print(f"Done. Saved {len(npy_files)} samples to {out_dir}")
+
+    if metrics:
+        psnr_real_mean = float(np.mean([m["psnr_real"] for m in metrics]))
+        psnr_pred_mean = float(np.mean([m["psnr_pred"] for m in metrics]))
+        ssim_real_mean = float(np.mean([m["ssim_real"] for m in metrics]))
+        ssim_pred_mean = float(np.mean([m["ssim_pred"] for m in metrics]))
+        print("\n[Image metrics vs img_clean (bucket-ideal recon)]")
+        print(f"  real : PSNR={psnr_real_mean:.2f} dB, SSIM={ssim_real_mean:.4f}")
+        print(f"  pred : PSNR={psnr_pred_mean:.2f} dB, SSIM={ssim_pred_mean:.4f}")
 
 if __name__ == "__main__":
     main()
